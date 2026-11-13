@@ -25,3 +25,20 @@ fn close_frame_has_no_members_besides_type() {
         SessionMessage::Close
     );
 }
+
+#[test]
+fn negotiation_message_id_is_optional_for_older_peers() {
+    let legacy = json!({"type": "offer", "payload": "sdp"});
+    let decoded = serde_json::from_value::<TransportNegotiationMessage>(legacy).unwrap();
+    assert_eq!(decoded.message_id, None);
+
+    let correlated = TransportNegotiationMessage {
+        message_type: "answer".into(),
+        payload: "sdp".into(),
+        message_id: Some("offer-1".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(correlated).unwrap(),
+        json!({"type": "answer", "payload": "sdp", "messageId": "offer-1"})
+    );
+}

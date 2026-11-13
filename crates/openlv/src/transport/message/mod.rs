@@ -8,6 +8,8 @@ pub struct TransportNegotiationMessage {
     #[serde(rename = "type")]
     pub message_type: String,
     pub payload: String,
+    #[serde(rename = "messageId", skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Clone)]

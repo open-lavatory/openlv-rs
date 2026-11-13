@@ -233,6 +233,7 @@ struct SessionInner {
     state_tx: broadcast::Sender<SessionStateObject>,
     request_tx: broadcast::Sender<Value>,
     response_tx: broadcast::Sender<SessionMessage>,
+    offer_answer_tx: broadcast::Sender<String>,
     signaling: SignalingLayer,
     transport: TransportLayer,
     error: RwLock<Option<String>>,
@@ -374,6 +375,7 @@ fn build_session(
     let (state_tx, _) = broadcast::channel(32);
     let (request_tx, _) = broadcast::channel(32);
     let (response_tx, _) = broadcast::channel(64);
+    let (offer_answer_tx, _) = broadcast::channel(16);
     let (transport, transport_events) = TransportLayer::new(is_host);
 
     Session {
@@ -385,6 +387,7 @@ fn build_session(
             state_tx,
             request_tx,
             response_tx,
+            offer_answer_tx,
             signaling,
             transport,
             error: RwLock::new(None),
@@ -729,13 +732,16 @@ impl SessionInner {
         while let Ok(payload) = message_rx.recv().await {
             let negotiation =
                 match serde_json::from_value::<TransportNegotiationMessage>(payload.clone()) {
-                    Ok(nego) => Some(nego),
+                    Ok(nego) => Some((nego, None)),
                     Err(_) => serde_json::from_value::<SessionMessage>(payload)
                         .ok()
                         .and_then(|msg| match msg {
-                            SessionMessage::Request { payload, .. } => {
-                                serde_json::from_value::<TransportNegotiationMessage>(payload).ok()
-                            }
+                            SessionMessage::Request {
+                                message_id,
+                                payload,
+                            } => serde_json::from_value::<TransportNegotiationMessage>(payload)
+                                .ok()
+                                .map(|negotiation| (negotiation, Some(message_id))),
                             other => {
                                 let _ = self.response_tx.send(other);
                                 None
@@ -743,10 +749,15 @@ impl SessionInner {
                         }),
                 };
 
-            if let Some(negotiation) = negotiation
-                && let Err(error) = self.transport.handle(negotiation).await
-            {
-                tracing::warn!("transport negotiation failed: {error}");
+            if let Some((negotiation, request_id)) = negotiation {
+                let answer_id = (negotiation.message_type == "answer")
+                    .then(|| negotiation.message_id.clone())
+                    .flatten();
+                if let Err(error) = self.transport.handle(negotiation, request_id).await {
+                    tracing::warn!("transport negotiation failed: {error}");
+                } else if let Some(answer_id) = answer_id {
+                    let _ = self.offer_answer_tx.send(answer_id);
+                }
             }
         }
     }
@@ -842,11 +853,52 @@ impl SessionInner {
         &self,
         negotiation: TransportNegotiationMessage,
     ) -> Result<(), OpenLvError> {
+        let message_id = if negotiation.message_type == "offer" {
+            negotiation
+                .message_id
+                .clone()
+                .unwrap_or_else(|| Uuid::new_v4().to_string())
+        } else {
+            Uuid::new_v4().to_string()
+        };
+        let is_offer = negotiation.message_type == "offer";
         let request = SessionMessage::Request {
-            message_id: Uuid::new_v4().to_string(),
+            message_id: message_id.clone(),
             payload: serde_json::to_value(negotiation)?,
         };
-        self.signaling.send(serde_json::to_value(request)?).await
+        let payload = serde_json::to_value(request)?;
+        self.signaling.send(payload.clone()).await?;
+
+        if is_offer {
+            let signaling = self.signaling.clone();
+            let mut answers = self.offer_answer_tx.subscribe();
+            let mut states = self.state_tx.subscribe();
+            let session_id = message_id;
+            self.control.spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            if let Err(error) = signaling.send(payload.clone()).await {
+                                tracing::debug!(%error, "failed to resend WebRTC offer");
+                            }
+                        }
+                        answer = answers.recv() => match answer {
+                            Ok(answer_id) if answer_id == session_id => return,
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => return,
+                        },
+                        state = states.recv() => match state {
+                            Ok(SessionStateObject { status: SessionState::Connected | SessionState::Disconnected, .. }) => return,
+                            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                            Err(broadcast::error::RecvError::Closed) => return,
+                        }
+                    }
+                }
+            })?;
+        }
+        Ok(())
     }
 
     async fn handle_transport_payload(self: &Arc<Self>, raw: String) -> Result<(), OpenLvError> {

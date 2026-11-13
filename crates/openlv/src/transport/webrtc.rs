@@ -49,6 +49,7 @@ impl PeerConnectionEventHandler for TransportHandler {
             .send(TransportEvent::Negotiation(TransportNegotiationMessage {
                 message_type: "candidate".into(),
                 payload,
+                message_id: None,
             }))
             .await;
     }
@@ -84,6 +85,8 @@ pub struct TransportLayer {
     peer_connection: Mutex<Option<Arc<dyn PeerConnection>>>,
     data_channel: Arc<Mutex<Option<Arc<dyn DataChannel>>>>,
     pending_candidates: Arc<Mutex<Vec<webrtc::peer_connection::RTCIceCandidateInit>>>,
+    pending_offer: Mutex<Option<String>>,
+    sent_answer: Mutex<Option<(String, TransportNegotiationMessage)>>,
     unflushed: Arc<watch::Sender<bool>>,
 }
 
@@ -101,6 +104,8 @@ impl TransportLayer {
                 peer_connection: Mutex::new(None),
                 data_channel: Arc::new(Mutex::new(None)),
                 pending_candidates: Arc::new(Mutex::new(Vec::new())),
+                pending_offer: Mutex::new(None),
+                sent_answer: Mutex::new(None),
                 unflushed: Arc::new(watch::channel(false).0),
             },
             event_rx,
@@ -184,11 +189,15 @@ impl TransportLayer {
                 .await
                 .map_err(transport_error)?;
 
+            let offer_id = uuid::Uuid::new_v4().to_string();
+            *self.pending_offer.lock().await = Some(offer_id.clone());
+
             let _ = self
                 .event_tx
                 .send(TransportEvent::Negotiation(TransportNegotiationMessage {
                     message_type: "offer".into(),
                     payload: serde_json::to_string(&offer)?,
+                    message_id: Some(offer_id),
                 }))
                 .await;
         }
@@ -216,6 +225,8 @@ impl TransportLayer {
         }
 
         self.pending_candidates.lock().await.clear();
+        *self.pending_offer.lock().await = None;
+        *self.sent_answer.lock().await = None;
         self.set_state(TransportState::Standby);
         Ok(())
     }
@@ -236,7 +247,11 @@ impl TransportLayer {
         Ok(())
     }
 
-    pub async fn handle(&self, message: TransportNegotiationMessage) -> Result<(), OpenLvError> {
+    pub async fn handle(
+        &self,
+        message: TransportNegotiationMessage,
+        request_id: Option<String>,
+    ) -> Result<(), OpenLvError> {
         let peer_connection = self.peer_connection.lock().await;
         let pc = peer_connection
             .as_ref()
@@ -246,7 +261,20 @@ impl TransportLayer {
             TransportNegotiationMessage {
                 message_type,
                 payload,
+                message_id,
             } if message_type == "offer" => {
+                let offer_id = request_id.or(message_id);
+                if let Some(offer_id) = offer_id.as_ref()
+                    && let Some((previous_offer_id, answer)) =
+                        self.sent_answer.lock().await.as_ref()
+                    && previous_offer_id == offer_id
+                {
+                    let _ = self
+                        .event_tx
+                        .send(TransportEvent::Negotiation(answer.clone()))
+                        .await;
+                    return Ok(());
+                }
                 let offer: RTCSessionDescription = serde_json::from_str(&payload)?;
                 pc.set_remote_description(offer)
                     .await
@@ -259,27 +287,44 @@ impl TransportLayer {
                     .await
                     .map_err(transport_error)?;
 
+                let response = TransportNegotiationMessage {
+                    message_type: "answer".into(),
+                    payload: serde_json::to_string(&answer)?,
+                    message_id: offer_id.clone(),
+                };
+                if let Some(offer_id) = offer_id {
+                    *self.sent_answer.lock().await = Some((offer_id, response.clone()));
+                }
                 let _ = self
                     .event_tx
-                    .send(TransportEvent::Negotiation(TransportNegotiationMessage {
-                        message_type: "answer".into(),
-                        payload: serde_json::to_string(&answer)?,
-                    }))
+                    .send(TransportEvent::Negotiation(response.clone()))
                     .await;
             }
             TransportNegotiationMessage {
                 message_type,
                 payload,
+                message_id,
             } if message_type == "answer" => {
+                let offer_id = self.pending_offer.lock().await.clone();
+                if let Some(offer_id) = offer_id.as_ref()
+                    && message_id.as_ref().is_some_and(|id| id != offer_id)
+                {
+                    return Ok(());
+                }
+                if offer_id.is_none() && (message_id.is_some() || request_id.is_some()) {
+                    return Ok(());
+                }
                 let answer: RTCSessionDescription = serde_json::from_str(&payload)?;
                 pc.set_remote_description(answer)
                     .await
                     .map_err(transport_error)?;
                 self.flush_pending_candidates(pc).await?;
+                *self.pending_offer.lock().await = None;
             }
             TransportNegotiationMessage {
                 message_type,
                 payload,
+                ..
             } if message_type == "candidate" => {
                 if payload.is_empty() {
                     return Ok(());

@@ -48,6 +48,7 @@ pub struct SignalingProperties {
     pub peer_key: Option<EncryptionKey>,
 }
 
+#[derive(Clone)]
 pub struct SignalingLayer {
     inner: Arc<SignalingInner>,
 }
