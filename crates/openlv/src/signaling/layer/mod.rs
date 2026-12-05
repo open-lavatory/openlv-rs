@@ -17,9 +17,7 @@ use super::{
     wire::{WirePrefix, WireRecipient, compose_frame, is_recipient, parse_frame},
 };
 use crate::{
-    encryption::{
-        DecryptionKey, EncryptionKey, HandshakeKey, parse_encryption_key, validate_public_key_hash,
-    },
+    encryption::{DecryptionKey, EncryptionKey, HandshakeKey, validate_public_key_hash},
     errors::OpenLvError,
 };
 
@@ -221,7 +219,7 @@ impl SignalingInner {
     fn pubkey_message(&self) -> SignalingMessage {
         SignalingMessage::Pubkey {
             payload: PubkeyPayload {
-                public_key: self.properties.encryption_key.to_string().to_string(),
+                public_key: self.properties.encryption_key.to_string(),
             },
             timestamp: current_timestamp(),
         }
@@ -401,7 +399,7 @@ impl SignalingInner {
                 SignalState::Handshake,
                 false,
             ) => {
-                let received_key = parse_encryption_key(&payload.public_key)?;
+                let received_key = EncryptionKey::from_base64(&payload.public_key)?;
 
                 if !validate_public_key_hash(&received_key, &self.properties.h)? {
                     tracing::warn!("host public key does not match expected hash");
@@ -428,7 +426,7 @@ impl SignalingInner {
                 SignalState::Handshake,
                 true,
             ) => {
-                let received_key = parse_encryption_key(&payload.public_key)?;
+                let received_key = EncryptionKey::from_base64(&payload.public_key)?;
 
                 // No peer key is recorded yet, so only the announced key may sign this frame.
                 if EncryptionKey::from_ciphertext(&frame.ciphertext)?.as_bytes()

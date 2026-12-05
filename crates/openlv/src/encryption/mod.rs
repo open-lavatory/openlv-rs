@@ -2,7 +2,7 @@ pub mod asymmetric;
 pub mod handshake;
 pub mod hash;
 
-pub use asymmetric::{DecryptionKey, EncryptionKey, KeyPair, parse_encryption_key};
+pub use asymmetric::{DecryptionKey, EncryptionKey, KeyPair};
 pub use handshake::HandshakeKey;
 pub use hash::{InitHash, PublicKeyHash, hash_public_key, init_hash, validate_public_key_hash};
 

@@ -8,22 +8,10 @@ fn test_hash_uses_raw_key_bytes() {
     for (i, b) in key_bytes.iter_mut().enumerate() {
         *b = i as u8;
     }
-    let expected_hex: String = Sha256::digest(key_bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
 
     let key = EncryptionKey::from_base64(&to_base64(&key_bytes)).unwrap();
     let hash = hash_public_key(&key);
-    assert_eq!(hash, expected_hex[..16]);
     assert_eq!(hash, "630dcd2966c43366");
-    assert_ne!(
-        hash,
-        Sha256::digest(key.to_string().as_bytes())
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()[..16]
-    );
 }
 
 #[test]
