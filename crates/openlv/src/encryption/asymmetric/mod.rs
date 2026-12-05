@@ -17,35 +17,12 @@ const KEY_INFO: &[u8] = b"openlv/1 peer-key";
 #[derive(Clone)]
 pub struct EncryptionKey {
     public_key: [u8; PUBLIC_KEY_BYTES],
-    serialized: String,
 }
 
-impl fmt::Debug for EncryptionKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EncryptionKey").finish_non_exhaustive()
-    }
-}
-
+#[derive(Clone)]
 pub struct DecryptionKey {
     secret_key: StaticSecret,
     public_key: [u8; PUBLIC_KEY_BYTES],
-    serialized: String,
-}
-
-impl Clone for DecryptionKey {
-    fn clone(&self) -> Self {
-        Self {
-            secret_key: StaticSecret::from(self.secret_key.to_bytes()),
-            public_key: self.public_key,
-            serialized: self.serialized.clone(),
-        }
-    }
-}
-
-impl fmt::Debug for DecryptionKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DecryptionKey").finish_non_exhaustive()
-    }
 }
 
 #[derive(Clone)]
@@ -57,19 +34,11 @@ pub struct KeyPair {
 impl EncryptionKey {
     pub fn from_base64(serialized: &str) -> Result<Self, OpenLvError> {
         let bytes = from_base64(serialized)?;
-        if bytes.len() != PUBLIC_KEY_BYTES {
-            return Err(OpenLvError::Encryption(
-                "public key must be 32 bytes".into(),
-            ));
-        }
+        let public_key: [u8; PUBLIC_KEY_BYTES] = bytes
+            .try_into()
+            .map_err(|_| OpenLvError::Encryption("public key must be 32 bytes".into()))?;
 
-        let mut public_key = [0u8; PUBLIC_KEY_BYTES];
-        public_key.copy_from_slice(&bytes);
-
-        Ok(Self {
-            public_key,
-            serialized: serialized.to_string(),
-        })
+        Ok(Self { public_key })
     }
 
     pub fn from_ciphertext(ciphertext: &str) -> Result<Self, OpenLvError> {
@@ -84,54 +53,33 @@ impl EncryptionKey {
     pub fn as_bytes(&self) -> &[u8] {
         &self.public_key
     }
+}
 
-    pub fn to_string(&self) -> &str {
-        &self.serialized
+impl fmt::Debug for EncryptionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncryptionKey").finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for EncryptionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", to_base64(&self.public_key))
     }
 }
 
 impl DecryptionKey {
     pub fn from_base64(serialized: &str) -> Result<Self, OpenLvError> {
         let bytes = from_base64(serialized)?;
-        if bytes.len() != PUBLIC_KEY_BYTES {
-            return Err(OpenLvError::Encryption(
-                "secret key must be 32 bytes".into(),
-            ));
-        }
+        let secret_bytes: [u8; PUBLIC_KEY_BYTES] = bytes
+            .try_into()
+            .map_err(|_| OpenLvError::Encryption("secret key must be 32 bytes".into()))?;
 
-        let mut secret_bytes = [0u8; PUBLIC_KEY_BYTES];
-        secret_bytes.copy_from_slice(&bytes);
         let secret_key = StaticSecret::from(secret_bytes);
 
         Ok(Self {
             public_key: *X25519PublicKey::from(&secret_key).as_bytes(),
             secret_key,
-            serialized: serialized.to_string(),
         })
-    }
-
-    pub fn to_string(&self) -> &str {
-        &self.serialized
-    }
-
-    fn cipher(&self, peer_public_key: &[u8], info: &[u8]) -> Result<Aes256Gcm, OpenLvError> {
-        let peer_public_key = <[u8; PUBLIC_KEY_BYTES]>::try_from(peer_public_key)
-            .map_err(|_| OpenLvError::Encryption("public key must be 32 bytes".into()))?;
-        let shared_secret = self
-            .secret_key
-            .diffie_hellman(&X25519PublicKey::from(peer_public_key));
-        if !shared_secret.was_contributory() {
-            return Err(OpenLvError::Encryption(
-                "peer public key yields an all-zero shared secret".into(),
-            ));
-        }
-
-        let mut key = [0u8; 32];
-        Hkdf::<Sha256>::new(None, shared_secret.as_bytes())
-            .expand(info, &mut key)
-            .expect("32 bytes is a valid HKDF-SHA256 output length");
-
-        Ok(Aes256Gcm::new(&key.into()))
     }
 
     pub fn encrypt(&self, message: &str, peer: &EncryptionKey) -> Result<String, OpenLvError> {
@@ -187,30 +135,50 @@ impl DecryptionKey {
 
         String::from_utf8(plaintext).map_err(|error| OpenLvError::Encryption(error.to_string()))
     }
+
+    fn cipher(&self, peer_public_key: &[u8], info: &[u8]) -> Result<Aes256Gcm, OpenLvError> {
+        let peer_public_key: [u8; PUBLIC_KEY_BYTES] = peer_public_key
+            .try_into()
+            .map_err(|_| OpenLvError::Encryption("public key must be 32 bytes".into()))?;
+        let shared_secret = self
+            .secret_key
+            .diffie_hellman(&X25519PublicKey::from(peer_public_key));
+        if !shared_secret.was_contributory() {
+            return Err(OpenLvError::Encryption(
+                "peer public key yields an all-zero shared secret".into(),
+            ));
+        }
+
+        let mut key = [0u8; 32];
+        Hkdf::<Sha256>::new(None, shared_secret.as_bytes())
+            .expand(info, &mut key)
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
+
+        Ok(Aes256Gcm::new(&key.into()))
+    }
+}
+
+impl fmt::Debug for DecryptionKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecryptionKey").finish_non_exhaustive()
+    }
 }
 
 impl KeyPair {
     pub fn generate() -> Result<Self, OpenLvError> {
         let secret_key = StaticSecret::random_from_rng(rand::thread_rng());
         let public_key = X25519PublicKey::from(&secret_key);
-        let secret_bytes = secret_key.to_bytes();
 
         Ok(Self {
             encryption_key: EncryptionKey {
                 public_key: *public_key.as_bytes(),
-                serialized: to_base64(public_key.as_bytes()),
             },
             decryption_key: DecryptionKey {
                 secret_key,
                 public_key: *public_key.as_bytes(),
-                serialized: to_base64(&secret_bytes),
             },
         })
     }
-}
-
-pub fn parse_encryption_key(serialized: &str) -> Result<EncryptionKey, OpenLvError> {
-    EncryptionKey::from_base64(serialized)
 }
 
 #[cfg(test)]
