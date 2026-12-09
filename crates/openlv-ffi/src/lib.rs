@@ -54,6 +54,7 @@ impl From<openlv::OpenLvError> for BridgeError {
             E::UnsupportedProtocol(_) => "unsupported_protocol",
             E::NoConnection => "no_connection",
             E::RequestTimeout(_) => "request_timeout",
+            E::InvalidFramePrefix => "invalid_frame_prefix",
             E::Other(_) => "other",
         };
         Self::failure(kind, value)
@@ -339,15 +340,6 @@ fn state_json(state: openlv::SessionStateObject) -> String {
         openlv::SessionState::Connected => "connected",
         openlv::SessionState::Disconnected => "disconnected",
     };
-    let signaling = state.signaling.map(|signaling| match signaling {
-        openlv::SignalState::Standby => "standby",
-        openlv::SignalState::Connecting => "connecting",
-        openlv::SignalState::Ready => "ready",
-        openlv::SignalState::Handshake => "handshake",
-        openlv::SignalState::HandshakePartial => "handshake_partial",
-        openlv::SignalState::Encrypted => "encrypted",
-        openlv::SignalState::Error => "error",
-    });
     let peer = state.peer_info.map(|peer| {
         json!({
             "identity": peer.identity,
@@ -357,7 +349,6 @@ fn state_json(state: openlv::SessionStateObject) -> String {
     });
     json!({
         "status": status,
-        "signaling": signaling,
         "peer": peer,
         "error": state.error,
     })
@@ -380,8 +371,8 @@ impl Session {
         uri.session_id.clone()
     }
 
-    /// The current state as a JSON object with `status`, `signaling`, `peer`
-    /// and `error`. Status and signaling values are snake case.
+    /// The current state as a JSON object with `status`, `peer` and `error`.
+    /// Status values are snake case.
     pub async fn state(&self) -> String {
         state_json(self.inner.state())
     }
