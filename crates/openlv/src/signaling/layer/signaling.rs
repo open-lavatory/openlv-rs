@@ -21,10 +21,10 @@ const DEFAULT_RESEND_INTERVAL: Duration = Duration::from_secs(2);
 /// Signaling layer for the OpenLV handshake protocol.
 ///
 /// <https://openlv.sh/api/handshake#data>
-pub struct Signaling {
-    phase: Phase,
+pub struct SignalingLayer {
+    phase: SignalingPhase,
     transmit: VecDeque<String>,
-    events: VecDeque<Event>,
+    events: VecDeque<SignalingEvent>,
 
     is_host: bool,
 
@@ -42,7 +42,7 @@ pub struct Signaling {
 
 /// Current phase of the signaling layer.
 #[derive(Debug, Clone)]
-pub enum Phase {
+pub enum SignalingPhase {
     // Host
     AwaitingFlash {
         deadline_interval: Duration,
@@ -71,7 +71,7 @@ pub enum Phase {
 
 /// Events emitted by the signaling layer.
 #[derive(Debug, Clone)]
-pub enum Event {
+pub enum SignalingEvent {
     /// Signaling layer has established a connection with the peer.
     Established {
         peer: EncryptionKey,
@@ -89,7 +89,7 @@ pub enum FailReason {
     HostKeyMismatch,
 }
 
-impl Signaling {
+impl SignalingLayer {
     /// Starts a new signaling layer in host mode.
     pub fn host(
         handshake_key: HandshakeKey,
@@ -97,9 +97,9 @@ impl Signaling {
         capabilities: PeerCapabilities,
         now: Instant,
         wall_now: SystemTime,
-    ) -> Signaling {
-        Signaling {
-            phase: Phase::AwaitingFlash {
+    ) -> SignalingLayer {
+        SignalingLayer {
+            phase: SignalingPhase::AwaitingFlash {
                 deadline_interval: DEFAULT_DEADLINE_INTERVAL,
             },
             transmit: VecDeque::new(),
@@ -126,9 +126,9 @@ impl Signaling {
         peer_key_hash: String,
         now: Instant,
         wall_now: SystemTime,
-    ) -> Result<Signaling, OpenLvError> {
-        let mut s = Signaling {
-            phase: Phase::AwaitingHostKey { peer_key_hash },
+    ) -> Result<SignalingLayer, OpenLvError> {
+        let mut s = SignalingLayer {
+            phase: SignalingPhase::AwaitingHostKey { peer_key_hash },
             transmit: VecDeque::new(),
             events: VecDeque::new(),
             is_host: false,
@@ -149,7 +149,7 @@ impl Signaling {
 
     /// Queues an application payload for the peer. Only valid once established.
     pub fn send(&mut self, data: Value, now: Instant) -> Result<(), OpenLvError> {
-        let Phase::Established { peer, .. } = &self.phase else {
+        let SignalingPhase::Established { peer, .. } = &self.phase else {
             return Err(OpenLvError::Signaling(
                 "cannot send before signaling is established".into(),
             ));
@@ -220,13 +220,18 @@ impl Signaling {
     }
 
     /// Returns the next event, if any.
-    pub fn poll_event(&mut self) -> Option<Event> {
+    pub fn poll_event(&mut self) -> Option<SignalingEvent> {
         self.events.pop_front()
+    }
+
+    /// Returns the current phase.
+    pub fn phase(&self) -> &SignalingPhase {
+        &self.phase
     }
 
     /// Returns whether the signaling layer has entered the Failed state.
     pub fn failed(&self) -> bool {
-        matches!(self.phase, Phase::Failed)
+        matches!(self.phase, SignalingPhase::Failed)
     }
 
     fn on_message(&mut self, payload: &str, now: Instant) -> Result<(), OpenLvError> {
@@ -238,7 +243,7 @@ impl Signaling {
 
         match &self.phase {
             // Host
-            Phase::AwaitingFlash { deadline_interval } => {
+            SignalingPhase::AwaitingFlash { deadline_interval } => {
                 let deadline = now + *deadline_interval;
 
                 let msg = self.decrypt_handshake_frame(frame)?;
@@ -248,9 +253,9 @@ impl Signaling {
                 self.queue_repeating(now, frame);
 
                 self.deadline = Some(deadline);
-                self.phase = Phase::AwaitingClientKey;
+                self.phase = SignalingPhase::AwaitingClientKey;
             }
-            Phase::AwaitingClientKey => {
+            SignalingPhase::AwaitingClientKey => {
                 let expected_key = EncryptionKey::from_ciphertext(&frame.ciphertext)?;
                 let msg = self.decrypt_encrypted_frame(frame, None)?;
                 let peer_key = self.parse_pubkey_message(msg)?;
@@ -266,16 +271,16 @@ impl Signaling {
                 let frame = self.encrypted_frame(&peer_key, self.caps_message(now))?;
                 self.queue_repeating(now, frame);
 
-                self.phase = Phase::AwaitingClientCaps { peer: peer_key };
+                self.phase = SignalingPhase::AwaitingClientCaps { peer: peer_key };
             }
-            Phase::AwaitingClientCaps { peer } => {
+            SignalingPhase::AwaitingClientCaps { peer } => {
                 let msg = self.decrypt_encrypted_frame(frame, Some(peer))?;
                 let caps = self.parse_caps_message(msg)?;
                 self.establish(peer.clone(), caps);
             }
 
             // Client
-            Phase::AwaitingHostKey { peer_key_hash } => {
+            SignalingPhase::AwaitingHostKey { peer_key_hash } => {
                 let msg = self.decrypt_handshake_frame(frame)?;
                 let peer_key = self.parse_pubkey_message(msg)?;
 
@@ -287,9 +292,9 @@ impl Signaling {
                 let frame = self.encrypted_frame(&peer_key, self.pubkey_message(now))?;
                 self.queue_repeating(now, frame);
 
-                self.phase = Phase::AwaitingHostCaps { peer: peer_key };
+                self.phase = SignalingPhase::AwaitingHostCaps { peer: peer_key };
             }
-            Phase::AwaitingHostCaps { peer } => {
+            SignalingPhase::AwaitingHostCaps { peer } => {
                 let peer = peer.clone();
                 let msg = self.decrypt_encrypted_frame(frame, Some(&peer))?;
                 let caps = self.parse_caps_message(msg)?;
@@ -301,13 +306,13 @@ impl Signaling {
             }
 
             // Shared
-            Phase::Established { peer, .. } => {
+            SignalingPhase::Established { peer, .. } => {
                 let peer = peer.clone();
                 let msg = self.decrypt_encrypted_frame(frame, Some(&peer))?;
 
                 match msg {
                     SignalingMessage::Data { payload, .. } => {
-                        self.events.push_back(Event::Data(payload));
+                        self.events.push_back(SignalingEvent::Data(payload));
                     }
                     //? The host repeats its capabilities until it receives ours, so a duplicate
                     //? means our reply was lost. Only the client answers, or the two would loop.
@@ -318,7 +323,7 @@ impl Signaling {
                     other => tracing::debug!("ignoring message in established phase: {other:?}"),
                 }
             }
-            Phase::Failed => {
+            SignalingPhase::Failed => {
                 //? Technically unreachable, included for completeness.
                 return Err(OpenLvError::ProtocolViolation("failed".into()));
             }
@@ -330,17 +335,17 @@ impl Signaling {
     fn establish(&mut self, peer: EncryptionKey, peer_caps: PeerCapabilities) {
         self.deadline = None;
         self.next_resend = None;
-        self.events.push_back(Event::Established {
+        self.events.push_back(SignalingEvent::Established {
             peer: peer.clone(),
             peer_caps: peer_caps.clone(),
         });
-        self.phase = Phase::Established { peer, peer_caps };
+        self.phase = SignalingPhase::Established { peer, peer_caps };
     }
 
     fn fail(&mut self, reason: FailReason) {
         self.transmit.clear();
-        self.events.push_back(Event::Failed(reason));
-        self.phase = Phase::Failed;
+        self.events.push_back(SignalingEvent::Failed(reason));
+        self.phase = SignalingPhase::Failed;
     }
 
     fn parse_flash_message(&self, msg: SignalingMessage) -> Result<(), OpenLvError> {
@@ -486,14 +491,14 @@ mod tests {
         let host_keys = KeyPair::generate().unwrap();
         let client_keys = KeyPair::generate().unwrap();
 
-        let mut host = Signaling::host(
+        let mut host = SignalingLayer::host(
             handshake_key.clone(),
             host_keys.decryption_key,
             caps("host"),
             now,
             wall_now,
         );
-        let mut client = Signaling::client(
+        let mut client = SignalingLayer::client(
             handshake_key,
             client_keys.decryption_key,
             caps("client"),
@@ -511,24 +516,24 @@ mod tests {
             deliver(&mut host, &mut client, now);
         }
 
-        let Some(Event::Established { peer, peer_caps }) = host.poll_event() else {
+        let Some(SignalingEvent::Established { peer, peer_caps }) = host.poll_event() else {
             panic!("host did not establish");
         };
         assert_eq!(peer, client_keys.encryption_key);
         assert_eq!(peer_caps, caps("client"));
 
-        let Some(Event::Established { peer, peer_caps }) = client.poll_event() else {
+        let Some(SignalingEvent::Established { peer, peer_caps }) = client.poll_event() else {
             panic!("client did not establish");
         };
         assert_eq!(peer, host_keys.encryption_key);
         assert_eq!(peer_caps, caps("host"));
     }
 
-    fn established(s: &Signaling) -> bool {
-        matches!(s.phase, Phase::Established { .. })
+    fn established(s: &SignalingLayer) -> bool {
+        matches!(s.phase, SignalingPhase::Established { .. })
     }
 
-    fn deliver(from: &mut Signaling, to: &mut Signaling, now: Instant) {
+    fn deliver(from: &mut SignalingLayer, to: &mut SignalingLayer, now: Instant) {
         while let Some(frame) = from.poll_transmit() {
             to.handle(&frame, now);
         }
