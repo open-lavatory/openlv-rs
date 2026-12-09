@@ -11,7 +11,7 @@ use crate::{
     signaling::{
         SignalingMessage,
         message::PubkeyPayload,
-        wire::{WireFrame, WirePrefix, WireRecipient, compose_frame, parse_frame},
+        wire::{WireFrame, WirePrefix, WireRecipient},
     },
 };
 
@@ -26,7 +26,7 @@ pub struct SignalingLayer {
     transmit: VecDeque<String>,
     events: VecDeque<SignalingEvent>,
 
-    is_host: bool,
+    role: WireRecipient,
 
     handshake_key: HandshakeKey,
     local_key: DecryptionKey,
@@ -104,7 +104,7 @@ impl SignalingLayer {
             },
             transmit: VecDeque::new(),
             events: VecDeque::new(),
-            is_host: true,
+            role: WireRecipient::Host,
             handshake_key,
             local_key,
             capabilities,
@@ -131,7 +131,7 @@ impl SignalingLayer {
             phase: SignalingPhase::AwaitingHostKey { peer_key_hash },
             transmit: VecDeque::new(),
             events: VecDeque::new(),
-            is_host: false,
+            role: WireRecipient::Client,
             handshake_key,
             local_key,
             capabilities,
@@ -235,8 +235,8 @@ impl SignalingLayer {
     }
 
     fn on_message(&mut self, payload: &str, now: Instant) -> Result<(), OpenLvError> {
-        let frame = parse_frame(&payload)?;
-        if frame.recipient != WireRecipient::for_role(self.is_host) {
+        let frame = WireFrame::from_str(payload)?;
+        if frame.recipient != self.role {
             tracing::debug!("received message intended for other peer");
             return Ok(());
         }
@@ -256,7 +256,7 @@ impl SignalingLayer {
                 self.phase = SignalingPhase::AwaitingClientKey;
             }
             SignalingPhase::AwaitingClientKey => {
-                let expected_key = EncryptionKey::from_ciphertext(&frame.ciphertext)?;
+                let expected_key = EncryptionKey::from_ciphertext(&frame.payload)?;
                 let msg = self.decrypt_encrypted_frame(frame, None)?;
                 let peer_key = self.parse_pubkey_message(msg)?;
 
@@ -316,7 +316,7 @@ impl SignalingLayer {
                     }
                     //? The host repeats its capabilities until it receives ours, so a duplicate
                     //? means our reply was lost. Only the client answers, or the two would loop.
-                    SignalingMessage::Capabilities { .. } if !self.is_host => {
+                    SignalingMessage::Capabilities { .. } if self.role == WireRecipient::Client => {
                         let frame = self.encrypted_frame(&peer, self.caps_message(now))?;
                         self.queue(frame);
                     }
@@ -404,7 +404,7 @@ impl SignalingLayer {
             return Err(OpenLvError::InvalidFramePrefix);
         }
 
-        let plaintext = self.handshake_key.decrypt(&frame.ciphertext)?;
+        let plaintext = self.handshake_key.decrypt(&frame.payload)?;
         // TODO: Validate directly in deserialization
         let msg: SignalingMessage = serde_json::from_str(&plaintext)?;
         if !msg.validate().is_ok() {
@@ -425,7 +425,7 @@ impl SignalingLayer {
             return Err(OpenLvError::InvalidFramePrefix);
         }
 
-        let plaintext = self.local_key.decrypt(&frame.ciphertext, peer_key)?;
+        let plaintext = self.local_key.decrypt(&frame.payload, peer_key)?;
         let msg: SignalingMessage = serde_json::from_str(&plaintext)?;
         if !msg.validate().is_ok() {
             return Err(OpenLvError::ProtocolViolation(
@@ -436,33 +436,33 @@ impl SignalingLayer {
         Ok(msg)
     }
 
-    fn handshake_frame(&self, msg: SignalingMessage) -> Result<String, OpenLvError> {
-        let recipient = WireRecipient::for_role(!self.is_host);
+    fn handshake_frame(&self, msg: SignalingMessage) -> Result<WireFrame, OpenLvError> {
+        let recipient = self.role.other();
         let plaintext = serde_json::to_string(&msg)?;
         let ciphertext = self.handshake_key.encrypt(&plaintext)?;
 
-        Ok(compose_frame(WirePrefix::Handshake, recipient, ciphertext))
+        Ok(WireFrame::new(WirePrefix::Handshake, recipient, ciphertext))
     }
 
     fn encrypted_frame(
         &self,
         peer_key: &EncryptionKey,
         msg: SignalingMessage,
-    ) -> Result<String, OpenLvError> {
-        let recipient = WireRecipient::for_role(!self.is_host);
+    ) -> Result<WireFrame, OpenLvError> {
+        let recipient = self.role.other();
         let plaintext = serde_json::to_string(&msg)?;
         let ciphertext = self.local_key.encrypt(&plaintext, peer_key)?;
 
-        Ok(compose_frame(WirePrefix::Encrypted, recipient, ciphertext))
+        Ok(WireFrame::new(WirePrefix::Encrypted, recipient, ciphertext))
     }
 
-    fn queue(&mut self, frame: String) {
-        self.transmit.push_back(frame);
+    fn queue(&mut self, frame: WireFrame) {
+        self.transmit.push_back(frame.to_string());
     }
 
-    fn queue_repeating(&mut self, now: Instant, frame: String) {
-        self.transmit.push_back(frame.clone());
-        self.next_resend = Some((now + self.resend_interval, frame));
+    fn queue_repeating(&mut self, now: Instant, frame: WireFrame) {
+        self.transmit.push_back(frame.to_string());
+        self.next_resend = Some((now + self.resend_interval, frame.to_string()));
     }
 
     fn unix_millis(&self, now: Instant) -> u64 {
