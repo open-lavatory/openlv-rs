@@ -47,6 +47,9 @@ pub enum OpenLvError {
     #[error("response channel closed")]
     ResponseChannelClosed,
 
+    #[error("invalid frame prefix")]
+    InvalidFramePrefix,
+
     #[error("{0}")]
     Other(String),
 }
