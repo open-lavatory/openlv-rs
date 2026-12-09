@@ -73,7 +73,7 @@ pub use session::{
     RequestHandler, Session, SessionConfig, SessionState, SessionStateObject, connect_session,
     create_session, dapp, request_handler, wallet,
 };
-pub use signaling::{PeerCapabilities, PeerInfo, SignalState, SignalingProtocol};
+pub use signaling::{PeerCapabilities, PeerInfo, SignalingProtocol};
 pub use url::SessionUri;
 
 /// Convenient re-exports for the most common use cases.

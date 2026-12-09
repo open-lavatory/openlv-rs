@@ -7,9 +7,10 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::{Instant, SystemTime},
 };
 
 use serde_json::Value;
@@ -20,8 +21,8 @@ use crate::{
     encryption::{DecryptionKey, EncryptionKey, HandshakeKey, KeyPair, PublicKeyHash, init_hash},
     errors::OpenLvError,
     signaling::{
-        PeerCapabilities, PeerInfo, SignalState, SignalingLayer, SignalingProperties,
-        SignalingProtocol, create_signaling_channel, signaling_layer_from_version1,
+        PeerCapabilities, PeerInfo, SignalingLayer, SignalingProtocol, create_signaling_channel,
+        layer::{SignalingEvent, driver},
     },
     transport::{
         SessionMessage, TransportEvent, TransportLayer, TransportNegotiationMessage, TransportState,
@@ -61,7 +62,6 @@ pub enum SessionState {
 #[derive(Debug, Clone)]
 pub struct SessionStateObject {
     pub status: SessionState,
-    pub signaling: Option<SignalState>,
     pub peer_info: Option<PeerInfo>,
     pub error: Option<String>,
 }
@@ -69,7 +69,6 @@ pub struct SessionStateObject {
 #[derive(Default)]
 pub struct SessionInitParameters {
     pub session_id: Option<String>,
-    pub h: Option<String>,
     pub k: Option<HandshakeKey>,
     pub p: Option<String>,
     pub s: Option<String>,
@@ -181,9 +180,9 @@ struct SessionInner {
     state_tx: broadcast::Sender<SessionStateObject>,
     request_tx: broadcast::Sender<Value>,
     response_tx: broadcast::Sender<SessionMessage>,
-    signaling: SignalingLayer,
+    capabilities: PeerCapabilities,
+    peer: OnceLock<(EncryptionKey, PeerCapabilities)>,
     transport: TransportLayer,
-    relying_key: Arc<RwLock<Option<EncryptionKey>>>,
     error: RwLock<Option<String>>,
     decryption_key: DecryptionKey,
     on_message: RequestHandler,
@@ -203,7 +202,6 @@ pub async fn create_session(
         None => HandshakeKey::generate()?,
     };
 
-    let init_hash = init_hash(init.h.as_deref(), &key_pair.encryption_key)?;
     let protocol = SignalingProtocol::from(
         init.p
             .ok_or_else(|| OpenLvError::Session("signaling protocol is required".into()))?,
@@ -211,22 +209,6 @@ pub async fn create_session(
     let server = init
         .s
         .ok_or_else(|| OpenLvError::Session("signaling server is required".into()))?;
-
-    let channel = create_signaling_channel(&protocol, &session_id, &server)?;
-    let signaling = SignalingLayer::new(
-        channel,
-        SignalingProperties {
-            is_host: init_hash.is_host,
-            h: init_hash.hash.clone(),
-            handshake_key: Some(handshake_key.clone()),
-            encryption_key: key_pair.encryption_key.clone(),
-            decryption_key: key_pair.decryption_key.clone(),
-            capabilities: PeerCapabilities {
-                transports: vec!["wrtc".to_string()],
-                info: init.info,
-            },
-        },
-    );
 
     let uri = SessionUri::new(
         &session_id,
@@ -239,8 +221,8 @@ pub async fn create_session(
     Ok(build_session(
         uri,
         true,
-        signaling,
         key_pair.decryption_key,
+        init.info,
         on_message,
     ))
 }
@@ -263,21 +245,11 @@ async fn connect_session_with_info(
     let key_pair = KeyPair::generate()?;
     let init_hash = init_hash(Some(&version1.key_hash.0), &key_pair.encryption_key)?;
 
-    let signaling = signaling_layer_from_version1(
-        &version1,
-        &key_pair,
-        init_hash.is_host,
-        PeerCapabilities {
-            transports: vec!["wrtc".to_string()],
-            info,
-        },
-    )?;
-
     Ok(build_session(
         uri,
         init_hash.is_host,
-        signaling,
         key_pair.decryption_key,
+        info,
         on_message,
     ))
 }
@@ -285,15 +257,14 @@ async fn connect_session_with_info(
 fn build_session(
     uri: SessionUri,
     is_host: bool,
-    signaling: SignalingLayer,
     decryption_key: DecryptionKey,
+    info: Option<PeerInfo>,
     on_message: RequestHandler,
 ) -> Session {
     let (state_tx, _) = broadcast::channel(32);
     let (request_tx, _) = broadcast::channel(32);
     let (response_tx, _) = broadcast::channel(64);
     let (transport, transport_events) = TransportLayer::new(is_host);
-    let relying_key = signaling.relying_key_handle();
 
     Session {
         inner: Arc::new(SessionInner {
@@ -303,9 +274,12 @@ fn build_session(
             state_tx,
             request_tx,
             response_tx,
-            signaling,
+            capabilities: PeerCapabilities {
+                transports: vec!["wrtc".to_string()],
+                info,
+            },
+            peer: OnceLock::new(),
             transport,
-            relying_key,
             error: RwLock::new(None),
             decryption_key,
             on_message,
@@ -332,9 +306,11 @@ impl Session {
                     .ok_or_else(|| OpenLvError::Session("session already connected".into()))?;
 
                 inner.set_status(SessionState::Signaling);
-                inner.start_event_loops(transport_events)?;
+                let (events_tx, events_rx) = mpsc::unbounded_channel();
+                let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
+                inner.start_event_loops(transport_events, events_rx, outbound_tx)?;
 
-                inner.signaling.setup().await
+                inner.start_signaling(events_tx, outbound_rx).await
             })
             .await
     }
@@ -357,9 +333,8 @@ impl Session {
                 self.inner.control.wait_for_tasks().await;
 
                 let transport_result = self.inner.transport.teardown().await;
-                let signaling_result = self.inner.signaling.teardown().await;
                 self.inner.set_status(SessionState::Disconnected);
-                transport_result.and(signaling_result)
+                transport_result
             })
             .await
             .clone()
@@ -373,12 +348,7 @@ impl Session {
     pub fn state(&self) -> SessionStateObject {
         SessionStateObject {
             status: self.inner.status(),
-            signaling: Some(self.inner.signaling.state()),
-            peer_info: self
-                .inner
-                .signaling
-                .peer_capabilities()
-                .and_then(|capabilities| capabilities.info),
+            peer_info: self.inner.peer_info(),
             error: self.inner.error(),
         }
     }
@@ -420,7 +390,7 @@ impl Session {
         self.inner
             .control
             .run_operation(async move {
-                if inner.signaling.state() != SignalState::Encrypted {
+                if inner.peer.get().is_none() {
                     return Err(OpenLvError::Session("session not ready".into()));
                 }
 
@@ -462,14 +432,64 @@ impl SessionInner {
     fn start_event_loops(
         self: &Arc<Self>,
         transport_events: mpsc::Receiver<TransportEvent>,
+        signaling_events: mpsc::UnboundedReceiver<SignalingEvent>,
+        signaling_tx: mpsc::UnboundedSender<Value>,
     ) -> Result<(), OpenLvError> {
         self.control
-            .spawn(Arc::clone(self).run_signal_state_loop())?;
-        self.control
-            .spawn(Arc::clone(self).run_signal_message_loop())?;
+            .spawn(Arc::clone(self).run_signaling_loop(signaling_events))?;
         let state_rx = self.transport.subscribe_state();
+        self.control.spawn(Arc::clone(self).run_transport_loop(
+            transport_events,
+            state_rx,
+            signaling_tx,
+        ))?;
+        Ok(())
+    }
+
+    /// Sets up the signaling channel and spawns the driver as a session task,
+    /// so close aborts it with the other loops.
+    async fn start_signaling(
+        &self,
+        events: mpsc::UnboundedSender<SignalingEvent>,
+        outbound: mpsc::UnboundedReceiver<Value>,
+    ) -> Result<(), OpenLvError> {
+        let SessionUri::Version1(uri) = &self.uri;
+        let mut channel = create_signaling_channel(
+            &uri.signaling_protocol,
+            &uri.session_id,
+            &uri.signaling_server,
+        )?;
+
+        let handshake_key = uri.shared_key.clone();
+        let local_key = self.decryption_key.clone();
+        let capabilities = self.capabilities.clone();
+        let (now, wall_now) = (Instant::now(), SystemTime::now());
+        let signaling = if self.is_host {
+            SignalingLayer::host(handshake_key, local_key, capabilities, now, wall_now)
+        } else {
+            let peer_key_hash = uri.key_hash.0.clone();
+            SignalingLayer::client(
+                handshake_key,
+                local_key,
+                capabilities,
+                peer_key_hash,
+                now,
+                wall_now,
+            )?
+        };
+
+        channel.setup().await?;
+        let (inbound_tx, inbound_rx) = mpsc::unbounded_channel();
+        channel
+            .subscribe(Box::new(move |frame| {
+                let _ = inbound_tx.send(frame);
+            }))
+            .await?;
+
         self.control
-            .spawn(Arc::clone(self).run_transport_loop(transport_events, state_rx))?;
+            .spawn(driver(signaling, channel, inbound_rx, outbound, events))?;
+
+        self.set_status(SessionState::Ready);
         Ok(())
     }
 
@@ -566,8 +586,18 @@ impl SessionInner {
     }
 
     fn select_transport(&self) -> Option<String> {
-        let peer = self.signaling.peer_capabilities()?;
-        select_transport_id(self.is_host, &["wrtc"], &peer.transports).map(str::to_string)
+        let (_, peer_caps) = self.peer.get()?;
+        select_transport_id(
+            self.is_host,
+            &self.capabilities.transports,
+            &peer_caps.transports,
+        )
+        .map(str::to_string)
+    }
+
+    fn peer_info(&self) -> Option<PeerInfo> {
+        let (_, peer_caps) = self.peer.get()?;
+        peer_caps.info.clone()
     }
 
     fn set_status(&self, new_status: SessionState) {
@@ -577,71 +607,67 @@ impl SessionInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_status;
         let _ = self.state_tx.send(SessionStateObject {
             status: new_status,
-            signaling: Some(self.signaling.state()),
-            peer_info: self
-                .signaling
-                .peer_capabilities()
-                .and_then(|capabilities| capabilities.info),
+            peer_info: self.peer_info(),
             error: self.error(),
         });
     }
 
-    async fn run_signal_state_loop(self: Arc<Self>) {
-        let mut state_rx = self.signaling.subscribe_state();
-
-        while let Ok(signal_state) = state_rx.recv().await {
-            match signal_state {
-                SignalState::Ready => self.set_status(SessionState::Ready),
-                SignalState::Handshake | SignalState::HandshakePartial => {
-                    self.set_status(SessionState::Linking);
+    async fn run_signaling_loop(
+        self: Arc<Self>,
+        mut events: mpsc::UnboundedReceiver<SignalingEvent>,
+    ) {
+        while let Some(event) = events.recv().await {
+            match event {
+                SignalingEvent::Established { peer, peer_caps } => {
+                    self.handle_signaling_established(peer, peer_caps).await;
                 }
-                SignalState::Encrypted => {
-                    if self.select_transport().is_none() {
-                        self.set_error("no common transport with peer");
-                        self.set_status(SessionState::Disconnected);
-                    } else if let Err(error) = self.transport.setup().await {
-                        tracing::error!("transport setup failed: {error}");
-                        self.set_error(error.to_string());
-                        self.set_status(SessionState::Disconnected);
-                    }
-                }
-                SignalState::Error => {
+                SignalingEvent::Data(payload) => self.handle_signaling_data(payload).await,
+                SignalingEvent::Failed(reason) => {
+                    tracing::warn!(?reason, "signaling failed");
                     self.set_error("signaling failed or timed out");
                     self.set_status(SessionState::Disconnected);
                 }
-                _ => {}
             }
+        }
+    }
+
+    async fn handle_signaling_established(&self, peer: EncryptionKey, peer_caps: PeerCapabilities) {
+        let _ = self.peer.set((peer, peer_caps));
+
+        if self.select_transport().is_none() {
+            self.set_error("no common transport with peer");
+            self.set_status(SessionState::Disconnected);
+        } else if let Err(error) = self.transport.setup().await {
+            tracing::error!("transport setup failed: {error}");
+            self.set_error(error.to_string());
+            self.set_status(SessionState::Disconnected);
         }
     }
 
     /// Routes transport negotiation messages arriving over signaling.
     /// Handles both standalone transport messages (JS-style) and
     /// SessionMessage::Request wrapping (Rust-style).
-    async fn run_signal_message_loop(self: Arc<Self>) {
-        let mut message_rx = self.signaling.subscribe_messages();
+    async fn handle_signaling_data(&self, payload: Value) {
+        let negotiation =
+            match serde_json::from_value::<TransportNegotiationMessage>(payload.clone()) {
+                Ok(nego) => Some(nego),
+                Err(_) => serde_json::from_value::<SessionMessage>(payload)
+                    .ok()
+                    .and_then(|msg| match msg {
+                        SessionMessage::Request { payload, .. } => {
+                            serde_json::from_value::<TransportNegotiationMessage>(payload).ok()
+                        }
+                        other => {
+                            let _ = self.response_tx.send(other);
+                            None
+                        }
+                    }),
+            };
 
-        while let Ok(payload) = message_rx.recv().await {
-            let negotiation =
-                match serde_json::from_value::<TransportNegotiationMessage>(payload.clone()) {
-                    Ok(nego) => Some(nego),
-                    Err(_) => serde_json::from_value::<SessionMessage>(payload)
-                        .ok()
-                        .and_then(|msg| match msg {
-                            SessionMessage::Request { payload, .. } => {
-                                serde_json::from_value::<TransportNegotiationMessage>(payload).ok()
-                            }
-                            other => {
-                                let _ = self.response_tx.send(other);
-                                None
-                            }
-                        }),
-                };
-
-            if let Some(negotiation) = negotiation
-                && let Err(error) = self.transport.handle(negotiation).await
-            {
-                tracing::warn!("transport negotiation failed: {error}");
-            }
+        if let Some(negotiation) = negotiation
+            && let Err(error) = self.transport.handle(negotiation).await
+        {
+            tracing::warn!("transport negotiation failed: {error}");
         }
     }
 
@@ -649,13 +675,14 @@ impl SessionInner {
         self: Arc<Self>,
         mut events: mpsc::Receiver<TransportEvent>,
         mut state_rx: broadcast::Receiver<TransportState>,
+        signaling_tx: mpsc::UnboundedSender<Value>,
     ) {
         let mut watching_state = true;
 
         loop {
             tokio::select! {
                 event = events.recv() => match event {
-                    Some(event) => self.handle_transport_event(event).await,
+                    Some(event) => self.handle_transport_event(event, &signaling_tx).await,
                     None => return,
                 },
                 state = state_rx.recv(), if watching_state => match state {
@@ -663,7 +690,7 @@ impl SessionInner {
                     Ok(TransportState::Error) => {
                         // The transport queues a frame before it reports `Error`, so a peer `Close` is already queued.
                         while let Ok(event) = events.try_recv() {
-                            self.handle_transport_event(event).await;
+                            self.handle_transport_event(event, &signaling_tx).await;
                         }
                         self.set_transport_error();
                         self.set_status(SessionState::Disconnected);
@@ -676,10 +703,14 @@ impl SessionInner {
         }
     }
 
-    async fn handle_transport_event(self: &Arc<Self>, event: TransportEvent) {
+    async fn handle_transport_event(
+        self: &Arc<Self>,
+        event: TransportEvent,
+        signaling_tx: &mpsc::UnboundedSender<Value>,
+    ) {
         match event {
             TransportEvent::Negotiation(negotiation) => {
-                if let Err(error) = self.relay_negotiation(negotiation).await {
+                if let Err(error) = self.relay_negotiation(negotiation, signaling_tx).await {
                     tracing::warn!("failed to relay negotiation over signaling: {error}");
                 }
             }
@@ -694,22 +725,20 @@ impl SessionInner {
     async fn relay_negotiation(
         &self,
         negotiation: TransportNegotiationMessage,
+        signaling_tx: &mpsc::UnboundedSender<Value>,
     ) -> Result<(), OpenLvError> {
         let request = SessionMessage::Request {
             message_id: Uuid::new_v4().to_string(),
             payload: serde_json::to_value(negotiation)?,
         };
-        self.signaling.send(serde_json::to_value(request)?).await
+        signaling_tx
+            .send(serde_json::to_value(request)?)
+            .map_err(|_| OpenLvError::Signaling("signaling driver stopped".into()))
     }
 
     async fn handle_transport_payload(self: &Arc<Self>, raw: String) -> Result<(), OpenLvError> {
-        let plaintext = {
-            let relying_key = self
-                .relying_key
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            self.decryption_key.decrypt(&raw, relying_key.as_ref())?
-        };
+        let relying_key = self.peer.get().map(|(key, _)| key);
+        let plaintext = self.decryption_key.decrypt(&raw, relying_key)?;
         self.handle_session_frame(&plaintext)
     }
 
@@ -789,16 +818,11 @@ impl SessionInner {
 
     async fn send_session_message(&self, message: &SessionMessage) -> Result<(), OpenLvError> {
         let plaintext = serde_json::to_string(message)?;
-        let encrypted = {
-            let relying_key = self
-                .relying_key
-                .read()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let relying_key = relying_key
-                .as_ref()
-                .ok_or_else(|| OpenLvError::Session("relying party public key not found".into()))?;
-            self.decryption_key.encrypt(&plaintext, relying_key)?
-        };
+        let (relying_key, _) = self
+            .peer
+            .get()
+            .ok_or_else(|| OpenLvError::Session("relying party public key not found".into()))?;
+        let encrypted = self.decryption_key.encrypt(&plaintext, relying_key)?;
 
         self.transport.send(&encrypted).await
     }
@@ -806,22 +830,18 @@ impl SessionInner {
 
 fn select_transport_id<'a>(
     is_host: bool,
-    own_transports: &'a [&'a str],
+    own_transports: &'a [String],
     peer_transports: &'a [String],
 ) -> Option<&'a str> {
-    let host_preference: Vec<&str> = if is_host {
-        own_transports.to_vec()
+    let (host_preference, client_supported) = if is_host {
+        (own_transports, peer_transports)
     } else {
-        peer_transports.iter().map(String::as_str).collect()
-    };
-    let client_supported: Vec<&str> = if is_host {
-        peer_transports.iter().map(String::as_str).collect()
-    } else {
-        own_transports.to_vec()
+        (peer_transports, own_transports)
     };
     host_preference
-        .into_iter()
+        .iter()
         .find(|transport| client_supported.contains(transport))
+        .map(String::as_str)
 }
 
 #[cfg(test)]

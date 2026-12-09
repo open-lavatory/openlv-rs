@@ -14,7 +14,7 @@ const PUBLIC_KEY_BYTES: usize = 32;
 const NONCE_BYTES: usize = 12;
 const KEY_INFO: &[u8] = b"openlv/1 peer-key";
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EncryptionKey {
     public_key: [u8; PUBLIC_KEY_BYTES],
     serialized: String,
@@ -108,6 +108,14 @@ impl DecryptionKey {
             secret_key,
             serialized: serialized.to_string(),
         })
+    }
+
+    pub fn public_key(&self) -> EncryptionKey {
+        let serialized = to_base64(&self.public_key);
+        EncryptionKey {
+            public_key: self.public_key,
+            serialized,
+        }
     }
 
     pub fn to_string(&self) -> &str {
