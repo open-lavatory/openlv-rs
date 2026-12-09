@@ -315,11 +315,11 @@ async fn shutdown_racing_handler_admission_destroys_every_started_callback() {
 
 #[test]
 fn selects_the_first_host_preference_supported_by_the_client() {
-    let host = ["ws", "wrtc"];
+    let host = vec!["ws".to_string(), "wrtc".to_string()];
     let client = vec!["wrtc".to_string(), "ws".to_string()];
     assert_eq!(select_transport_id(true, &host, &client), Some("ws"));
 
-    let client_own = ["wrtc", "ws"];
+    let client_own = vec!["wrtc".to_string(), "ws".to_string()];
     let host_peer = vec!["ws".to_string(), "wrtc".to_string()];
     assert_eq!(
         select_transport_id(false, &client_own, &host_peer),
@@ -329,7 +329,7 @@ fn selects_the_first_host_preference_supported_by_the_client() {
 
 #[test]
 fn rejects_disjoint_transport_lists() {
-    let host = ["wrtc"];
+    let host = vec!["wrtc".to_string()];
     let client = vec!["ws".to_string()];
     assert_eq!(select_transport_id(true, &host, &client), None);
 }

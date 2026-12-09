@@ -3,12 +3,9 @@ use std::time::Instant;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::{
-    OpenLvError,
-    signaling::{
-        SignalingChannel,
-        layer::{SignalingEvent, SignalingLayer},
-    },
+use crate::signaling::{
+    SignalingChannel,
+    layer::{SignalingEvent, SignalingLayer},
 };
 
 /// Drives the signaling layer until it fails or `outbound` closes.
@@ -22,7 +19,7 @@ pub async fn driver(
     mut inbound: mpsc::UnboundedReceiver<String>,
     mut outbound: mpsc::UnboundedReceiver<Value>,
     events: mpsc::UnboundedSender<SignalingEvent>,
-) -> Result<(), OpenLvError> {
+) {
     loop {
         while let Some(frame) = core.poll_transmit() {
             if let Err(error) = channel.publish(&frame).await {
@@ -60,5 +57,7 @@ pub async fn driver(
         }
     }
 
-    channel.teardown().await
+    if let Err(error) = channel.teardown().await {
+        tracing::warn!("failed to tear down signaling channel: {error}");
+    }
 }

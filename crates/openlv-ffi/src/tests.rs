@@ -59,7 +59,6 @@ fn request_errors_keep_distinct_kinds() {
 fn state_json_uses_snake_case_names() {
     let state = openlv::SessionStateObject {
         status: openlv::SessionState::Disconnected,
-        signaling: Some(openlv::SignalState::HandshakePartial),
         peer_info: Some(openlv::PeerInfo {
             identity: "wallet".into(),
             name: "Wallet".into(),
@@ -74,7 +73,6 @@ fn state_json_uses_snake_case_names() {
         value,
         json!({
             "status": "disconnected",
-            "signaling": "handshake_partial",
             "peer": {"identity": "wallet", "name": "Wallet", "icon": null},
             "error": "closed by peer",
         })
