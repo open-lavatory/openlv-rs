@@ -149,7 +149,7 @@ impl SignalingLayer {
     }
 
     /// Queues an application payload for the peer. Only valid once established.
-    pub fn send(&mut self, data: Value, now: Instant) -> Result<(), OpenLvError> {
+    pub fn send(&mut self, payload: Value, now: Instant) -> Result<(), OpenLvError> {
         let SignalingPhase::Established { peer, .. } = &self.phase else {
             return Err(OpenLvError::Signaling(
                 "cannot send before signaling is established".into(),
@@ -157,10 +157,7 @@ impl SignalingLayer {
         };
 
         let peer = peer.clone();
-        let msg = SignalingMessage::Data {
-            payload: data,
-            timestamp: self.unix_millis(now),
-        };
+        let msg = SignalingMessage::data(payload, self.unix_millis(now));
         let frame = self.encrypted_frame(&peer, msg)?;
         self.queue(frame);
         Ok(())
@@ -378,26 +375,20 @@ impl SignalingLayer {
     }
 
     fn flash_message(&self, now: Instant) -> SignalingMessage {
-        SignalingMessage::Flash {
-            payload: Value::Object(Default::default()),
-            timestamp: self.unix_millis(now),
-        }
+        SignalingMessage::flash(self.unix_millis(now))
     }
 
     fn pubkey_message(&self, now: Instant) -> SignalingMessage {
-        SignalingMessage::Pubkey {
-            payload: PubkeyPayload {
+        SignalingMessage::pubkey(
+            PubkeyPayload {
                 public_key: self.local_key.public_key().to_string().to_string(),
             },
-            timestamp: self.unix_millis(now),
-        }
+            self.unix_millis(now),
+        )
     }
 
     fn caps_message(&self, now: Instant) -> SignalingMessage {
-        SignalingMessage::Capabilities {
-            payload: self.capabilities.clone(),
-            timestamp: self.unix_millis(now),
-        }
+        SignalingMessage::capabilities(self.capabilities.clone(), self.unix_millis(now))
     }
 
     fn decrypt_handshake_frame(&self, frame: WireFrame) -> Result<SignalingMessage, OpenLvError> {
@@ -406,15 +397,7 @@ impl SignalingLayer {
         }
 
         let plaintext = self.handshake_key.decrypt(&frame.payload)?;
-        // TODO: Validate directly in deserialization
-        let msg: SignalingMessage = serde_json::from_str(&plaintext)?;
-        if !msg.validate().is_ok() {
-            return Err(OpenLvError::ProtocolViolation(
-                "invalid handshake message".into(),
-            ));
-        }
-
-        Ok(msg)
+        Ok(serde_json::from_str(&plaintext)?)
     }
 
     fn decrypt_encrypted_frame(
@@ -427,14 +410,7 @@ impl SignalingLayer {
         }
 
         let plaintext = self.local_key.decrypt(&frame.payload, peer_key)?;
-        let msg: SignalingMessage = serde_json::from_str(&plaintext)?;
-        if !msg.validate().is_ok() {
-            return Err(OpenLvError::ProtocolViolation(
-                "invalid encrypted message".into(),
-            ));
-        }
-
-        Ok(msg)
+        Ok(serde_json::from_str(&plaintext)?)
     }
 
     fn handshake_frame(&self, msg: SignalingMessage) -> Result<WireFrame, OpenLvError> {

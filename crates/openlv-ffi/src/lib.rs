@@ -106,8 +106,6 @@ impl TryFrom<PeerInfo> for openlv::PeerInfo {
             name: value.name,
             icon: value.icon,
         };
-        info.validate()
-            .map_err(|reason| BridgeError::failure("session", reason))?;
         Ok(info)
     }
 }

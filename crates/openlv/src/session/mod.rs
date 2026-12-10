@@ -133,10 +133,6 @@ impl SessionConfig {
         Fut: Future<Output = Result<Value, OpenLvError>> + Send + 'static,
     {
         let handler = request_handler(handler);
-        if let Some(info) = &self.info {
-            info.validate()
-                .map_err(|reason| OpenLvError::Session(reason.into()))?;
-        }
         match self.connect_url {
             Some(url) => connect_session_with_info(&url, handler, self.info).await,
             None => {
